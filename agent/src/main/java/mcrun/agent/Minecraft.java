@@ -1,4 +1,4 @@
-package dev.amberite.mcrun.agent;
+package mcrun.agent;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -6,16 +6,21 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** The running server, and the method its own RCON calls to run a command. */
+/** The running server, and what we use of it. */
 final class Minecraft {
     private static ClassLoader loader;
     private static String serverClass;
     private static Object server;
-    private static Command command;
+    private static volatile Command command;
+    private static Stats stats;
+    private static String noStats;
     private static volatile String misfit;
+
+    private static final Object RUNNING = new Object();
 
     private Minecraft() {}
 
@@ -27,6 +32,10 @@ final class Minecraft {
     static synchronized void serverIs(ClassLoader definedBy, String name) {
         loader = definedBy;
         serverClass = name;
+    }
+
+    static void isGame() {
+        misfit = "A game takes no commands";
     }
 
     static void misfit(String reason) {
@@ -46,7 +55,16 @@ final class Minecraft {
         return misfit == null && ServerTransformer.LOADING.equals(System.getProperty(ServerTransformer.STATE));
     }
 
-    static synchronized boolean ready() {
+    /** Also true when this version does not fit, as then nobody can tell. */
+    static boolean gotReady() {
+        return misfit != null || Boolean.getBoolean(ServerTransformer.STATE);
+    }
+
+    static boolean ready() {
+        return command != null || find();
+    }
+
+    private static synchronized boolean find() {
         if (command != null) {
             return true;
         }
@@ -57,7 +75,15 @@ final class Minecraft {
         try {
             Class<?> type = Class.forName(serverClass, false, loader);
             server = type.getField(ServerTransformer.SERVER).get(null);
-            command = findCommand();
+            Command found = findCommand();
+            // A server that takes commands is worth having without its stats.
+            try {
+                stats = new Stats(server);
+            } catch (Throwable error) {
+                noStats = error.toString();
+                System.err.println("[mcrun] No stats for this Minecraft version: " + noStats);
+            }
+            command = found;
             return true;
         } catch (Throwable error) {
             misfit(error.toString());
@@ -65,13 +91,35 @@ final class Minecraft {
         }
     }
 
-    /** Minecraft collects every RCON answer in one buffer, so commands go one at a time. */
-    static synchronized String run(String line) throws Throwable {
-        try {
-            return (String) command.run(line);
-        } catch (InvocationTargetException error) {
-            throw error.getCause();
+    /**
+     * Minecraft collects every RCON answer in one buffer, so commands go one at a time. A frozen
+     * server never answers, so nothing else may need this lock. One that stops would run them on this
+     * thread, in the middle of its last save.
+     */
+    static String run(String line) throws Throwable {
+        synchronized (RUNNING) {
+            if (stopping()) {
+                throw new IllegalStateException("The server is stopping");
+            }
+            try {
+                return (String) command.run(line);
+            } catch (InvocationTargetException error) {
+                throw error.getCause();
+            }
         }
+    }
+
+    /** Only once {@link #ready}. */
+    static String stats() throws ReflectiveOperationException {
+        if (stats == null) {
+            throw new NoSuchFieldException(noStats);
+        }
+        return stats.read();
+    }
+
+    /** Whether it is saving its world for the last time. Only once {@link #ready}. */
+    static boolean stopping() {
+        return stats != null && stats.stopping();
     }
 
     /**
@@ -79,21 +127,7 @@ final class Minecraft {
      * returns a text.
      */
     private static Command findCommand() throws ReflectiveOperationException {
-        Map<String, Method> found = new LinkedHashMap<>();
-        for (Class<?> type = server.getClass(); type != null; type = type.getSuperclass()) {
-            for (Class<?> implemented : type.getInterfaces()) {
-                for (Method method : implemented.getMethods()) {
-                    Class<?>[] takes = method.getParameterTypes();
-                    if (method.getReturnType() == String.class && takes.length == 1 && takes[0] == String.class) {
-                        found.put(method.getName(), method);
-                    }
-                }
-            }
-        }
-        if (found.size() != 1) {
-            throw new NoSuchMethodException("expected one command method, found " + found.values());
-        }
-        Method method = found.values().iterator().next();
+        Method method = onlyMethod(server, String.class, String.class);
         Command paper = paperCommand();
         if (paper != null) {
             return paper;
@@ -101,6 +135,52 @@ final class Minecraft {
         setPaperSender();
         method.setAccessible(true);
         return line -> method.invoke(server, line);
+    }
+
+    /** The one method with this shape in the interfaces of the server. Null returns whatever. */
+    static Method onlyMethod(Object server, Class<?> returns, Class<?>... takes) throws NoSuchMethodException {
+        Map<String, Method> found = new LinkedHashMap<>();
+        for (Class<?> type = server.getClass(); type != null; type = type.getSuperclass()) {
+            for (Class<?> implemented : type.getInterfaces()) {
+                for (Method method : implemented.getMethods()) {
+                    if ((returns == null || method.getReturnType() == returns)
+                            && Arrays.equals(method.getParameterTypes(), takes)) {
+                        found.put(method.getName(), method);
+                    }
+                }
+            }
+        }
+        if (found.size() != 1) {
+            throw new NoSuchMethodException(
+                    "expected one method from " + Arrays.toString(takes) + " to " + returns + ", found " + found.values());
+        }
+        return found.values().iterator().next();
+    }
+
+    /**
+     * Spigot and Paper run {@code start.sh} on {@code /restart} and after a crash, if there is one.
+     * That server would be one nobody knows about, so we have them find none: then they only stop.
+     * Again and again, because {@code /reload} reads the setting once more.
+     */
+    static void forgetRestartScript() {
+        try {
+            while (!ready()) {
+                if (misfit != null) {
+                    return;
+                }
+                Thread.sleep(1000);
+            }
+            Field script = Class.forName("org.spigotmc.SpigotConfig", true, server.getClass().getClassLoader())
+                    .getField("restartScript");
+            while (true) {
+                script.set(null, "restarted-by-mcrun-only");
+                Thread.sleep(1000);
+            }
+        } catch (ClassNotFoundException | InterruptedException notSpigot) {
+            // Nothing to forget.
+        } catch (ReflectiveOperationException error) {
+            System.err.println("[mcrun] This server may restart outside of mcrun: " + error);
+        }
     }
 
     /**

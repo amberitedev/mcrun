@@ -1,9 +1,8 @@
-package dev.amberite.mcrun.agent;
+package mcrun.agent;
 
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -15,6 +14,8 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.Properties;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 
 /**
  * An RCON server that is up before Minecraft is. Any RCON client can log in and run commands. Types
@@ -27,12 +28,18 @@ final class Remote {
     private static final int STATE = 100;
     private static final int STOP = 101;
     private static final int FAILED = 102;
+    private static final int STATS = 103;
+    private static final int PAUSE_SAVING = 104;
+    private static final int RESUME_SAVING = 105;
+    private static final int STACK_TRACE = 106;
 
     /** What RCON clients expect at most in one answer packet. */
     private static final int ANSWER_BYTES = 4096;
 
     private static final int LOGIN_BYTES = 1024;
     private static final int COMMAND_BYTES = 1024 * 1024;
+
+    private static final Packet DISCONNECTED = new Packet(0, 0, new byte[0]);
 
     private final byte[] password;
     private final long idleMillis;
@@ -46,11 +53,7 @@ final class Remote {
         forceMillis = Long.parseLong(settings.getProperty("force-stop-millis"));
     }
 
-    static void start(File folder) throws IOException {
-        Properties settings = new Properties();
-        try (InputStream file = Files.newInputStream(new File(folder, "agent.properties").toPath())) {
-            settings.load(file);
-        }
+    static void start(File folder, Properties settings) throws IOException {
         Remote remote = new Remote(settings);
         ServerSocket socket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
         thread("mcrun remote", () -> remote.accept(socket));
@@ -64,62 +67,111 @@ final class Remote {
     }
 
     /** Daemon threads, so they never keep Java alive after Minecraft has ended. */
-    private static void thread(String name, Runnable body) {
+    static Thread thread(String name, Runnable body) {
         Thread thread = new Thread(body, name);
         thread.setDaemon(true);
         thread.start();
+        return thread;
     }
 
     private void accept(ServerSocket server) {
+        boolean failed = false;
         while (true) {
             try {
                 Socket socket = server.accept();
                 thread("mcrun connection", () -> serve(socket));
-            } catch (IOException error) {
-                System.err.println("[mcrun] No longer accepting connections: " + error);
-                return;
+                failed = false;
+            } catch (Throwable error) {
+                // Such as too many open files, which may pass.
+                if (!failed) {
+                    System.err.println("[mcrun] Could not accept a connection: " + error);
+                }
+                failed = true;
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException stop) {
+                    return;
+                }
             }
         }
     }
 
     private void serve(Socket socket) {
-        try (Socket open = socket) {
-            open.setTcpNoDelay(true);
-            open.setSoTimeout(10_000);
-            DataInputStream in = new DataInputStream(open.getInputStream());
-            OutputStream out = open.getOutputStream();
+        // A frozen server never answers a command. On a thread of their own, answers do not keep us
+        // from seeing that the other end is gone.
+        BlockingQueue<Packet> requests = new LinkedBlockingQueue<>();
+        thread("mcrun answers", () -> answerAll(requests, socket));
+        try {
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(10_000);
+            DataInputStream in = new DataInputStream(socket.getInputStream());
+            OutputStream out = socket.getOutputStream();
             Packet login = Packet.read(in, LOGIN_BYTES);
             if (login.type != LOGIN || !MessageDigest.isEqual(login.body, password)) {
                 new Packet(-1, COMMAND, new byte[0]).write(out);
                 return;
             }
             new Packet(login.id, COMMAND, new byte[0]).write(out);
-            open.setSoTimeout(0);
+            socket.setSoTimeout(0);
             count(1);
             try {
                 while (true) {
-                    answer(Packet.read(in, COMMAND_BYTES), out);
+                    requests.add(Packet.read(in, COMMAND_BYTES));
                 }
             } finally {
                 count(-1);
             }
         } catch (IOException disconnected) {
             // The other end is gone, which is how every connection ends.
+        } finally {
+            requests.add(DISCONNECTED);
+        }
+    }
+
+    /** The only one to close the connection, once every request before the end has its answer. */
+    private static void answerAll(BlockingQueue<Packet> requests, Socket socket) {
+        try (Socket open = socket;
+                OutputStream out = open.getOutputStream()) {
+            for (Packet request = requests.take(); request != DISCONNECTED; request = requests.take()) {
+                answer(request, out);
+            }
+        } catch (IOException | InterruptedException disconnected) {
+            // Nobody waits for the rest.
         }
     }
 
     private static void answer(Packet request, OutputStream out) throws IOException {
         switch (request.type) {
             case COMMAND:
-                runCommand(request, out);
+                answerWhenReady(request, out, () -> Minecraft.run(new String(request.body, StandardCharsets.UTF_8)));
+                break;
+            case STATS:
+                answerWhenReady(request, out, Minecraft::stats);
+                break;
+            case PAUSE_SAVING:
+                answerWhenReady(
+                        request,
+                        out,
+                        () -> Saving.pause(Long.parseLong(new String(request.body, StandardCharsets.UTF_8))));
+                break;
+            case RESUME_SAVING:
+                answerWhenReady(
+                        request, out, () -> Saving.resume(new String(request.body, StandardCharsets.UTF_8)));
+                break;
+            case STACK_TRACE:
+                answer(request, out, MainThread::stackTrace);
                 break;
             case STATE:
                 new Packet(request.id, STATE, Minecraft.state()).write(out);
                 break;
             case STOP:
-                new Packet(request.id, STOP, new byte[0]).write(out);
-                // On its own thread, because it waits while the server loads.
-                thread("mcrun stop", Remote::stop);
+                try {
+                    new Packet(request.id, STOP, new byte[0]).write(out);
+                } finally {
+                    // Also when the other end is gone already. On its own thread, because it waits
+                    // while the server loads.
+                    thread("mcrun stop", Remote::stop);
+                }
                 break;
             default:
                 // Clients send a packet like this after a command to learn where its answer ends.
@@ -128,15 +180,23 @@ final class Remote {
         }
     }
 
-    private static void runCommand(Packet request, OutputStream out) throws IOException {
-        if (!Minecraft.ready()) {
-            new Packet(request.id, FAILED, "The server cannot run commands: " + Minecraft.state()).write(out);
-            return;
+    private interface Question {
+        String ask() throws Throwable;
+    }
+
+    private static void answerWhenReady(Packet request, OutputStream out, Question question) throws IOException {
+        if (Minecraft.ready()) {
+            answer(request, out, question);
+        } else {
+            new Packet(request.id, FAILED, "The server is not ready: " + Minecraft.state()).write(out);
         }
+    }
+
+    /** Splits the answer over as many packets as it needs. */
+    private static void answer(Packet request, OutputStream out, Question question) throws IOException {
         byte[] answer;
         try {
-            answer = Minecraft.run(new String(request.body, StandardCharsets.UTF_8))
-                    .getBytes(StandardCharsets.UTF_8);
+            answer = question.ask().getBytes(StandardCharsets.UTF_8);
         } catch (Throwable error) {
             new Packet(request.id, FAILED, error.toString()).write(out);
             return;
@@ -156,6 +216,7 @@ final class Remote {
      * then too, but it also stops logging, so nobody could tell.
      */
     private static void stop() {
+        End.asked = true;
         try {
             while (Minecraft.loading()) {
                 Thread.sleep(100);
@@ -165,6 +226,10 @@ final class Remote {
                 return;
             }
         } catch (Throwable error) {
+            // Asked twice. Exiting now would get in the way of the last save.
+            if (Minecraft.stopping()) {
+                return;
+            }
             System.err.println("[mcrun] The stop command failed, exiting instead: " + error);
         }
         System.exit(0);

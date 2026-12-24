@@ -9,8 +9,12 @@ pub struct Process {
 }
 
 impl Process {
-    /// The process running as `pid` now.
+    /// The process running as `pid` now. Never 0 or 1: those are no Java, and ending their group
+    /// would on Unix end us, or everything we may end.
     pub fn running(pid: u32) -> Option<Self> {
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return None;
+        }
         Some(Self {
             pid,
             started: platform::started(pid)?,
@@ -23,10 +27,13 @@ impl Process {
 
     /// Ends it and everything it started.
     pub fn kill(&self) -> io::Result<()> {
-        if self.is_running() {
-            platform::kill_tree(self.pid)
-        } else {
-            Ok(())
+        if !self.is_running() {
+            return Ok(());
+        }
+        match platform::kill_tree(self.pid) {
+            // It just ended by itself.
+            Err(_) if !self.is_running() => Ok(()),
+            result => result,
         }
     }
 
@@ -47,22 +54,25 @@ impl Process {
 mod platform {
     pub use super::unix::kill_tree;
 
-    /// The boot, and field 22 of `/proc/<pid>/stat`: clock ticks from that boot to the start.
+    /// The boot, and field 22 of `/proc/<pid>/stat`: clock ticks from that boot to the start. Field
+    /// 20 is the number of threads.
     pub fn started(pid: u32) -> Option<String> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The name in field 2 may hold spaces and parentheses; fields after it do not.
         let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-        // A zombie has ended, and stays listed until its parent asks about it.
-        if fields.next()? == "Z" {
+        let zombie = fields.next()? == "Z";
+        let threads = fields.nth(16)?;
+        // Stays listed until its parent asks about it. With more threads than the first, it is
+        // still ending.
+        if zombie && matches!(threads, "0" | "1") {
             return None;
         }
-        let ticks = fields.nth(18)?;
+        let ticks = fields.nth(1)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         Some(format!("{}:{ticks}", boot.trim()))
     }
 }
 
-/// Written against `proc_pidinfo` as documented; not yet run on a Mac.
 #[cfg(target_os = "macos")]
 mod platform {
     pub use super::unix::kill_tree;
@@ -106,15 +116,18 @@ mod unix {
 mod platform {
     use std::{
         io,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            process::CommandExt,
+        },
         process::{Command, Stdio},
     };
 
     use windows_sys::Win32::{
         Foundation::{FILETIME, WAIT_TIMEOUT},
         System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
+            CREATE_NO_WINDOW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
         },
     };
 
@@ -153,6 +166,7 @@ mod platform {
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status()?;
         if status.success() {
             Ok(())
@@ -176,5 +190,6 @@ mod tests {
             ..this
         };
         assert!(!earlier.is_running());
+        assert_eq!(Process::running(1), None);
     }
 }
