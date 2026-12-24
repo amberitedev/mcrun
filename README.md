@@ -1,5 +1,7 @@
 # mcrun
 
+> For now, mcrun is developed in the repository of Amberite, in [`packages/mcrun`](https://github.com/amberitedev/code/tree/main/packages/mcrun). This one stays as it was when it moved. Please open issues and pull requests there.
+
 Runs Minecraft servers and games from Rust, and does the hard parts for you.
 
 ```rust
